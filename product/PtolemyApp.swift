@@ -309,6 +309,25 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             : "Error: Could not set the pasteboard (empty or >1 MiB text, or agent not enabled inside Mac OS X?)."
     }
 
+    private func coreSend(hostPath: String, guestName: String?, timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        return client!.sendPath(hostPath: hostPath, guestName: guestName, seconds: timeout)
+            ? "Sent \(URL(fileURLWithPath: hostPath).lastPathComponent) to the guest"
+            : "Error: Could not send \(hostPath) (is the agent enabled inside Mac OS X?, name ≤255 bytes, file ≤4 GB; folders are tarred first)."
+    }
+
+    private func coreGet(guestPath: String, hostDirectory: String?, timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        /* The engine only publishes into a directory it owns and can realpath(); ~/Desktop is that
+         * directory. ~/Downloads is not used as a default for get: it is not owned by the engine. */
+        let dir = hostDirectory ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").path
+        return client!.getPath(guestPath: guestPath, hostDirectory: dir, seconds: timeout)
+            ? "Received \(guestPath) into \(dir)"
+            : "Error: Could not receive \(guestPath) (is the agent enabled inside Mac OS X?, path ≤4 KB, file ≤4 GB; folders are tarred first)."
+    }
+
     private func coreMachineInfo(specifiedFolder: URL?) -> String {
         coreAgentCommand(["/Ptolemy/machine"], timeout: 10, specifiedFolder: specifiedFolder)
     }
@@ -335,6 +354,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         manager.setEventHandler(self, andSelector: #selector(handleShutDown(_:_:)), forEventClass: ec, andEventID: aeCode("PtSh"))
         manager.setEventHandler(self, andSelector: #selector(handleAgentStatus(_:_:)), forEventClass: ec, andEventID: aeCode("PtAs"))
         manager.setEventHandler(self, andSelector: #selector(handleAgentCommand(_:_:)), forEventClass: ec, andEventID: aeCode("PtAc"))
+        manager.setEventHandler(self, andSelector: #selector(handleSendFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtSe"))
+        manager.setEventHandler(self, andSelector: #selector(handleGetFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtGe"))
         manager.setEventHandler(self, andSelector: #selector(handleClipboard(_:_:)), forEventClass: ec, andEventID: aeCode("PtCl"))
         manager.setEventHandler(self, andSelector: #selector(handleMachineInfo(_:_:)), forEventClass: ec, andEventID: aeCode("PtMi"))
         manager.setEventHandler(self, andSelector: #selector(handleGetToken(_:_:)), forEventClass: ec, andEventID: aeCode("PtTk"))
@@ -432,6 +453,26 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard let argv = argv, !argv.isEmpty else { sendReply(replyEvent, "Error: missing command text"); return }
         sendReply(replyEvent, coreAgentCommand(argv, timeout: 10,
                                                specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    @objc private func handleSendFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        guard let hostPath = directParamString(coreEvent), !hostPath.isEmpty else {
+            sendReply(replyEvent, "Error: missing host file path"); return
+        }
+        sendReply(replyEvent, coreSend(hostPath: hostPath, guestName: paramString(coreEvent, "PtGn"),
+                                       timeout: 60,
+                                       specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    @objc private func handleGetFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        guard let guestPath = directParamString(coreEvent), !guestPath.isEmpty else {
+            sendReply(replyEvent, "Error: missing guest file path"); return
+        }
+        sendReply(replyEvent, coreGet(guestPath: guestPath, hostDirectory: paramString(coreEvent, "PtHd"),
+                                      timeout: 60,
+                                      specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
     }
 
     @objc private func handleClipboard(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {

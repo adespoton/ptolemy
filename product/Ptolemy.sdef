@@ -25,6 +25,18 @@
             <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
             <result type="text"/>
         </command>
+        <command name="send file" code="PtOmPtSe" description="Send a host file or folder into the guest (folders are tarred on the Mac and untarred on the guest Desktop)">
+            <direct-parameter type="alias" description="Host file or folder to send"/>
+            <parameter name="guest name" code="PtGn" type="text" optional="yes" description="File name on the guest Desktop"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
+            <result type="text"/>
+        </command>
+        <command name="get file" code="PtOmPtGe" description="Get a file or folder from the guest to the host (folders are tarred in the guest, untarred here into a new folder)">
+            <direct-parameter type="text" description="Guest file or folder path (absolute)"/>
+            <parameter name="host directory" code="PtHd" type="alias" optional="yes" description="Host destination folder (default: Desktop)"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
+            <result type="text"/>
+        </command>
         <command name="set clipboard" code="PtOmPtCl" description="Set the guest pasteboard text">
             <direct-parameter type="text" description="Text to set on the pasteboard"/>
             <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>

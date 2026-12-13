@@ -631,6 +631,26 @@ func productSelfTest() throws {
     var badMagic = replyHeader(0, 0, 0); badMagic[0] = 0x58
     try check(AgentClient.decodeReplyHeader(badMagic) == nil, "PTA1 bad magic is rejected")
     try check(AgentClient.decodeReplyHeader([0x50, 0x54]) == nil, "PTA1 short header is rejected")
+    /* Folder transfer tar (host side of send/get): extracting twice never overwrites — the
+     * second lands in a new folder and the first keeps its contents and mode. */
+    let tarSource = root.appendingPathComponent("sendme")
+    try fm.createDirectory(at: tarSource.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try Data("payload".utf8).write(to: tarSource.appendingPathComponent("sub/file.txt"))
+    try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: tarSource.appendingPathComponent("sub/file.txt").path)
+    let tarFile = root.appendingPathComponent("sendme.tar")
+    try check(AgentClient.createTar(ofPath: tarSource.path, to: tarFile), "tar a folder for guest transfer")
+    let tarDest = root.appendingPathComponent("received")
+    try fm.createDirectory(at: tarDest, withIntermediateDirectories: false)
+    try check(AgentClient.extractTar(tarFile, intoDirectory: tarDest.path, rootName: "sendme"), "untar a transferred folder (first)")
+    try Data("edited".utf8).write(to: tarDest.appendingPathComponent("sendme/sub/file.txt"))
+    try check(AgentClient.extractTar(tarFile, intoDirectory: tarDest.path, rootName: "sendme"), "untar again never overwrites")
+    let first = tarDest.appendingPathComponent("sendme/sub/file.txt")
+    let second = tarDest.appendingPathComponent("sendme 2/sub/file.txt")
+    try check((try Data(contentsOf: first)) == Data("edited".utf8), "existing folder untouched by a later transfer")
+    try check((try Data(contentsOf: second)) == Data("payload".utf8), "second transfer in its own new folder with the tar contents")
+    let secondMode = try fm.attributesOfItem(atPath: second.path)[.posixPermissions] as? Int
+    try check(secondMode == 0o640, "tar preserves file mode (got \(String(describing: secondMode)))")
+    try check(AgentClient.shellQuote("a'b") == "'a'\\''b'", "shell quoting for guest-side tar commands")
     print(
         "PASS: Mac OS 9, Jaguar and Panther machines, PPC/Intel image controls, sparse disk recipe, locks, atomic create/resize rollback, one resize backup, session logs, native Tools checksums/idempotence and launch policy"
     )

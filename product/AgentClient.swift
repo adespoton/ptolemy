@@ -8,11 +8,14 @@ import Darwin
  *
  *   Op 0 status:      4-byte magic "PTA1", op=0, n=0, seconds -> text reply
  *   Op 1 command:     argv strings (count + length+bytes each), runs in the guest
+ *   Op 2 send file:   host path + guest name, file is copied into the guest
  *   Op 3 clipboard:   UTF-8 text (<= 1 MiB) set on the guest pasteboard
  *
  * All socket I/O is synchronous with a per-operation timeout. A single client
  * owns the socket for one operation at a time; connect/disconnect per call is
  * simplest and avoids state bugs. The guest agent must be running and enabled
+ *   Op 4 export:      guest path + host directory, file comes out of the guest
+ *
  * ("Enable development access" in the Ptolemy Agent app inside Mac OS X). */
 
 final class AgentClient {
@@ -184,4 +187,164 @@ final class AgentClient {
         return r.kind == 2 && r.status == 1
     }
 
+
+    /* Op 2: send a host file into the guest. hostPath is read on the Mac; the guest
+     * publishes it as guestName (no slashes) on its Desktop. Returns true on success. */
+    func sendFile(hostPath: String, guestName: String, seconds: Int = 60) -> Bool {
+        let hostBytes = [UInt8](hostPath.utf8)
+        let nameBytes = [UInt8](guestName.utf8)
+        guard !hostBytes.isEmpty, hostPath.hasPrefix("/"),
+              !nameBytes.isEmpty, guestName.count <= 255, !nameBytes.contains(0),
+              !nameBytes.contains(UInt8(ascii: "/")), nameBytes.first != UInt8(ascii: "."),
+              hostBytes.count <= 4096 else { return false }
+        var body = [UInt8]()
+        var pnBuf = [UInt8](repeating: 0, count: 4)
+        pnBuf[3] = UInt8(hostBytes.count & 0xff); pnBuf[2] = UInt8((hostBytes.count >> 8) & 0xff)
+        pnBuf[1] = UInt8((hostBytes.count >> 16) & 0xff); pnBuf[0] = UInt8((hostBytes.count >> 24) & 0xff)
+        body.append(contentsOf: pnBuf)
+        body.append(contentsOf: hostBytes)
+        var nnBuf = [UInt8](repeating: 0, count: 4)
+        nnBuf[3] = UInt8(nameBytes.count & 0xff); nnBuf[2] = UInt8((nameBytes.count >> 8) & 0xff)
+        nnBuf[1] = UInt8((nameBytes.count >> 16) & 0xff); nnBuf[0] = UInt8((nameBytes.count >> 24) & 0xff)
+        body.append(contentsOf: nnBuf)
+        body.append(contentsOf: nameBytes)
+        guard let r = transact(op: 2, body: body, seconds: seconds) else { return false }
+        /* A completed transfer replies kind=0, status=0; kind=2/status=1 is the engine's
+         * malformed-request reply. The file is only published on the guest after COMMIT,
+         * which the guest-side worker does before the transfer reply is sent. */
+        return r.kind == 0 && r.status == 0
+    }
+
+    /* Op 4: export a file from the guest to a host directory.
+     * guestPath must be absolute inside the guest; hostDirectory must exist and be owned
+     * (e.g. ~/Desktop; the engine rejects directories it cannot realpath()/own).
+     * Returns true when the file is published. */
+    func getFile(guestPath: String, hostDirectory: String, seconds: Int = 60) -> Bool {
+        let gBytes = [UInt8](guestPath.utf8)
+        let hBytes = [UInt8](hostDirectory.utf8)
+        guard !gBytes.isEmpty, guestPath.hasPrefix("/"),
+              !hBytes.isEmpty, hostDirectory.hasPrefix("/"),
+              gBytes.count <= 4096, hBytes.count <= 4096,
+              !gBytes.contains(0), !hBytes.contains(0) else { return false }
+        var body = [UInt8]()
+        body.reserveCapacity(gBytes.count + hBytes.count + 8)
+        var dnBuf = [UInt8](repeating: 0, count: 4)
+        dnBuf[3] = UInt8(hBytes.count & 0xff); dnBuf[2] = UInt8((hBytes.count >> 8) & 0xff)
+        dnBuf[1] = UInt8((hBytes.count >> 16) & 0xff); dnBuf[0] = UInt8((hBytes.count >> 24) & 0xff)
+        body.append(contentsOf: dnBuf)
+        body.append(contentsOf: hBytes)
+        var gnBuf = [UInt8](repeating: 0, count: 4)
+        gnBuf[3] = UInt8(gBytes.count & 0xff); gnBuf[2] = UInt8((gBytes.count >> 8) & 0xff)
+        gnBuf[1] = UInt8((gBytes.count >> 16) & 0xff); gnBuf[0] = UInt8((gBytes.count >> 24) & 0xff)
+        body.append(contentsOf: gnBuf)
+        body.append(contentsOf: gBytes)
+        guard let r = transact(op: 4, body: body, seconds: seconds) else { return false }
+        return r.kind == 0 && r.status == 0
+    }
+
+    /* Send a host file or folder into the guest. Single files go over op 2 directly (the engine
+     * streams a regular file from the host path; nothing file-sized is held in memory here).
+     * Folders — and their metadata — travel as a temp tar on the Mac: created with /usr/bin/tar
+     * (ustar, so Tiger's tar reads it), sent as one regular file, untarred onto the guest
+     * Desktop by a guest-side /bin/sh, then removed there. */
+    func sendPath(hostPath: String, guestName: String?, seconds: Int = 60) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDirectory) else { return false }
+        if !isDirectory.boolValue {
+            return sendFile(hostPath: hostPath,
+                            guestName: guestName ?? URL(fileURLWithPath: hostPath).lastPathComponent,
+                            seconds: seconds)
+        }
+        let base = guestName ?? URL(fileURLWithPath: hostPath).lastPathComponent
+        guard !base.isEmpty, base != ".", base != "..", !base.contains("/") else { return false }
+        let tarName = base.hasSuffix(".tar") ? base : base + ".tar"
+        guard !tarName.hasPrefix(".") else { return false } // op 2 rejects hidden guest names
+        let tarURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ptolemy-send-\(UUID().uuidString).tar")
+        defer { try? FileManager.default.removeItem(at: tarURL) }
+        guard Self.createTar(ofPath: hostPath, to: tarURL) else { return false }
+        guard sendFile(hostPath: tarURL.path, guestName: tarName, seconds: seconds) else { return false }
+        let desktopTar = "$HOME/Desktop/" + Self.shellQuote(tarName)
+        let script = "tar -xf " + desktopTar + " -C \"$HOME/Desktop\" && rm -f " + desktopTar
+        guard let result = command(argv: ["/bin/sh", "-c", script], seconds: max(seconds, 60)) else { return false }
+        return result.exitStatus == 0
+    }
+
+    /* Get a guest file or folder to a host directory. Single files come over op 4 directly.
+     * Folders are tarred inside the guest (to ~/<tarName>), exported as one file, untarred on
+     * the Mac into hostDirectory, and the guest tar is removed either way. */
+    func getPath(guestPath: String, hostDirectory: String, seconds: Int = 60) -> Bool {
+        guard guestPath.hasPrefix("/"), !guestPath.contains("\0"), guestPath.count <= 4096 else { return false }
+        /* `test` is a shell built-in in Tiger/Leopard (no /usr/bin/test shipped); ask /bin/sh. */
+        guard let probe = command(argv: ["/bin/sh", "-c", "test -d " + Self.shellQuote(guestPath)], seconds: 10),
+              probe.exitStatus == 0 else {
+            return getFile(guestPath: guestPath, hostDirectory: hostDirectory, seconds: seconds)
+        }
+        let name = (guestPath as NSString).lastPathComponent
+        let parent = (guestPath as NSString).deletingLastPathComponent
+        guard !name.isEmpty, name != ".", name != "..", !parent.isEmpty else { return false }
+        guard let homeResult = command(argv: ["/bin/sh", "-c", "printf %s \"$HOME\""], seconds: 10) else { return false }
+        let home = homeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard home.hasPrefix("/") else { return false }
+        let tarName = "ptolemy-export.tar"
+        let guestTar = home + "/" + tarName
+        let createScript = "tar -cf " + Self.shellQuote(guestTar)
+            + " -C " + Self.shellQuote(parent) + " " + Self.shellQuote(name)
+        guard let created = command(argv: ["/bin/sh", "-c", createScript], seconds: max(seconds, 60)),
+              created.exitStatus == 0 else { return false }
+        defer { _ = command(argv: ["/bin/sh", "-c", "rm -f " + Self.shellQuote(guestTar)], seconds: 10) }
+        guard getFile(guestPath: guestTar, hostDirectory: hostDirectory, seconds: seconds) else { return false }
+        let hostTar = URL(fileURLWithPath: hostDirectory).appendingPathComponent(tarName)
+        defer { try? FileManager.default.removeItem(at: hostTar) }
+        return Self.extractTar(hostTar, intoDirectory: hostDirectory, rootName: name)
+    }
+
+    /* Single-quote a string for /bin/sh: wrap in '…', turning each embedded ' into '\''. */
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /* tar the file or folder at hostPath (absolute) into tarURL, entries rooted at its basename. */
+    static func createTar(ofPath hostPath: String, to tarURL: URL) -> Bool {
+        let url = URL(fileURLWithPath: hostPath)
+        return runTar(["-cf", tarURL.path, "-C", url.deletingLastPathComponent().path, url.lastPathComponent])
+    }
+
+    /* Untar tarURL (entries rooted at rootName) into directory, never overwriting: extract
+     * into a fresh staging folder, then move the root folder to the first free name
+     * (rootName, "rootName 2", …) — as src/export.c publishes only under a free name. */
+    static func extractTar(_ tarURL: URL, intoDirectory directory: String, rootName: String) -> Bool {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: directory, isDirectory: true)
+        let staging = dir.appendingPathComponent(".ptolemy-incoming-" + UUID().uuidString, isDirectory: true)
+        do { try fm.createDirectory(at: staging, withIntermediateDirectories: false) } catch { return false }
+        defer { try? fm.removeItem(at: staging) }
+        guard runTar(["-xf", tarURL.path, "-C", staging.path]) else { return false }
+        let extracted = staging.appendingPathComponent(rootName, isDirectory: true)
+        guard fm.fileExists(atPath: extracted.path) else { return false }
+        var destination = dir.appendingPathComponent(rootName, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: destination.path) {
+            destination = dir.appendingPathComponent("\(rootName) \(suffix)", isDirectory: true)
+            suffix += 1
+        }
+        do { try fm.moveItem(at: extracted, to: destination) } catch { return false }
+        return true
+    }
+
+    private static func runTar(_ arguments: [String]) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return false
+        }
+        return process.terminationReason == .exit && process.terminationStatus == 0
+    }
 }
