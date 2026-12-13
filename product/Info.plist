@@ -10,6 +10,7 @@
 <key>CFBundleVersion</key><string>1.0b6</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Ptolemy Machine</string><key>LSHandlerRank</key><string>Owner</string><key>LSItemContentTypes</key><array><string>org.ptolemy.experimental.ptolemy-machine</string></array><key>LSTypeIsPackage</key><true/><key>CFBundleTypeExtensions</key><array><string>.ptolemy</string></array><key>CFBundleTypeRole</key><string>Editor</string><key>CFBundleTypeIconFile</key><string>PtolemyDocument</string></dict></array>
 <key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>org.ptolemy.experimental.ptolemy-machine</string><key>UTTypeDescription</key><string>Ptolemy Machine</string><key>UTTypeConformsTo</key><array><string>com.apple.package</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ptolemy</string></array></dict></dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>org.ptolemy.experimental.ptolemy-machine</string><key>CFBundleURLSchemes</key><array><string>ptolemy</string></array></dict></array>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

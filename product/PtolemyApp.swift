@@ -11,6 +11,13 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private var urls = [URL](), items = [Installation?](), index = 0, installer: URL?, identity: InstallerIdentity?,
         message = ""
     private var busy = false, quitting = false, running: URL?, started: Date?
+    /* ptolemy:// URLs can arrive before launch finishes (library not ready): queue, handle after. */
+    private var pendingURLs = [URL]()
+    /* Security token for ptolemy:// URLs: a web page does not know it, so it cannot drive a guest.
+     * The token can be exposed to AppleScript only when exposeTokenViaAppleScript is on. */
+    private var securityToken: String?, exposeTokenViaAppleScript = false
+    private weak var tokenFieldRef: NSTextField?
+    private let tokenFileName = "security-token"
     private let lock = NSLock()
     private var process: Process?, cancelled = false
     private var resources: ProductResources { ProductResources(root: Bundle.main.resourceURL!) }
@@ -53,6 +60,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         reload()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        securityToken = loadSecurityToken()
+        exposeTokenViaAppleScript = loadExposeTokenPref()
+        let queued = pendingURLs; pendingURLs = []
+        for u in queued { handleOpenURL(u) }
     }
     private func reload() {
         do {
@@ -65,6 +76,198 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         if !urls.indices.contains(index) { index = max(0, urls.count - 1) }
         refresh()
     }
+
+    /* ptolemy:// URLs. Only four operators are accepted, and every URL must carry the security
+     * token (?token=…): a web page does not know it, so it cannot even open a machine, let alone
+     * drive one. Running guest commands, transfers and the clipboard are AppleScript-only (see the
+     * AppleScript branch): they need macOS Automation permission, which is off by default. */
+
+    func application(_ app: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "ptolemy" {
+            guard window != nil else { pendingURLs.append(url); continue }
+            handleOpenURL(url)
+        }
+    }
+
+    private func handleOpenURL(_ url: URL) {
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        func q(_ name: String) -> String? {
+            components?.queryItems?.first(where: { $0.name == name })?.value
+        }
+        /* Operator: host part (ptolemy://pause) or ?action=. */
+        let action = (url.host.flatMap { $0.isEmpty ? nil : $0.lowercased() }) ?? q("action")?.lowercased()
+        guard let action = action, !action.isEmpty else {
+            show(InstallError("Invalid ptolemy:// URL \(url.absoluteString): expected ptolemy://<operator>?… (open, pause, resume, shut-down)"))
+            return
+        }
+        guard validateToken(url) else {
+            show(InstallError("Rejected ptolemy:// URL: missing or invalid security token (add ?token=…)."))
+            return
+        }
+        let pathQ = q("path"), machineQ = q("machine")
+        let specified = (machineQ ?? pathQ).flatMap { machine(namedOrPath: $0) }
+        if machineQ != nil, specified == nil {
+            show(InstallError("No such .ptolemy machine: \(machineQ!)"))
+            return
+        }
+        let result: String
+        switch action {
+        case "open":
+            let text = machineQ ?? pathQ ?? (url.path.isEmpty ? nil : url.path)
+            guard let folder = text.flatMap({ machine(namedOrPath: $0) }) else {
+                result = text.map { "Error: No such .ptolemy machine: \($0)" }
+                    ?? "Error: open needs ?path=<machine.ptolemy> (or ?machine=)."
+                break
+            }
+            result = coreOpen(folder, reportErrors: false)
+        case "pause", "resume", "shut-down":
+            let sig: Int32 = action == "pause" ? SIGUSR1 : action == "resume" ? SIGUSR2 : SIGHUP
+            let label = action == "pause" ? "Pause" : action == "resume" ? "Resume" : "Shut down"
+            if let pathQ = pathQ, machineQ == nil, specified == nil {
+                result = "Error: No such .ptolemy machine: \(pathQ)"
+            } else {
+                result = coreSignal(sig, label, specifiedFolder: specified)
+            }
+        default:
+            result = "Error: Unknown ptolemy:// operator: \(action). Use open, pause, resume or shut-down (commands and transfers are AppleScript-only)."
+        }
+        if result.hasPrefix("Error:") {
+            show(InstallError(String(result.dropFirst("Error: ".count)).trimmingCharacters(in: .whitespaces)))
+        } else {
+            state(result)
+        }
+    }
+
+    /* Shared operations behind the URL handler. Each returns result text ("Error: …" on failure). */
+    private func coreOpen(_ folder: URL, reportErrors: Bool) -> String {
+        openMachine(folder, reportErrors: reportErrors) ? "Opened \(folder.lastPathComponent)" : "Error: could not open \(folder.lastPathComponent)"
+    }
+
+    /* Signal the engine. A specified machine must be the running one; unspecified means the running machine. */
+    private func coreSignal(_ sig: Int32, _ label: String, specifiedFolder: URL?) -> String {
+        if let folder = specifiedFolder {
+            guard running == folder else { return "Error: \(folder.lastPathComponent) is not running." }
+        } else if running == nil {
+            return "Error: No machine is running."
+        }
+        return signalEngine(sig) ? "\(label) sent" : "Error: Cannot signal the engine process."
+    }
+
+    /* Find a library machine folder for a path given in a ptolemy:// URL. */
+    private func machineFolder(for path: String) -> URL? {
+        var text = path
+        if text.contains("+") { text = text.replacingOccurrences(of: "+", with: " ") }
+        if text.contains("%") { text = text.removingPercentEncoding ?? text }
+        let candidate = URL(fileURLWithPath: text)
+        if let i = urls.firstIndex(of: candidate) { return urls[i] }
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        if let i = urls.firstIndex(where: { $0.resolvingSymlinksInPath().standardizedFileURL == resolved }) {
+            return urls[i]
+        }
+        if candidate.pathExtension == "ptolemy", (try? Installation.load(candidate)) != nil {
+            return candidate
+        }
+        return nil
+    }
+
+    /* Resolve a machine by absolute path, library folder name ("Tiger.ptolemy"), or bare name ("Tiger"). */
+    private func machine(namedOrPath text: String) -> URL? {
+        let decoded = text.contains("+") ? text.replacingOccurrences(of: "+", with: " ") : text
+        if let folder = machineFolder(for: decoded) { return folder }
+        for u in urls where u.lastPathComponent == decoded { return u }
+        for u in urls where u.deletingPathExtension().lastPathComponent == decoded { return u }
+        if decoded.contains("%") {
+            if let percentDecoded = decoded.removingPercentEncoding, percentDecoded != decoded,
+               let folder = machine(namedOrPath: percentDecoded) { return folder }
+        }
+        return nil
+    }
+
+    /// The PID of the running engine process, or nil if no machine is running.
+    private func enginePID() -> pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return process?.processIdentifier
+    }
+
+    /// Send a signal to the running engine process. Silent: callers turn false into their own message.
+    @discardableResult
+    private func signalEngine(_ sig: Int32) -> Bool {
+        guard let pid = enginePID() else { return false }
+        return kill(pid, sig) == 0
+    }
+
+    private func openMachine(_ url: URL, reportErrors: Bool = true) -> Bool {
+        guard !busy else {
+            if reportErrors { show(InstallError("Another machine is running.")) }
+            return false
+        }
+        do { let _ = try Installation.load(url) } catch {
+            if reportErrors { show(error) }
+            return false
+        }
+        if let i = urls.firstIndex(of: url) { index = i }
+        message = ""
+        work {
+            try self.resources.validate()
+            try self.run(url)
+        }
+        return true
+    }
+
+    /* The security token file: <library root>/security-token (0600). */
+    private var tokenURL: URL {
+        library.root.appendingPathComponent(tokenFileName)
+    }
+
+    /* 128-bit token as 32 hex chars (16 random bytes; SystemRandomNumberGenerator is arc4random-backed). */
+    private func randomToken() -> String {
+        (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+    }
+
+    /* Load the stored security token, or generate and store a new one. Existing tokens keep working. */
+    private func loadSecurityToken() -> String {
+        if let existing = try? String(contentsOf: tokenURL, encoding: .utf8) {
+            let trimmed = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let newToken = randomToken()
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Whether the user has chosen to expose the token via AppleScript. */
+    private func loadExposeTokenPref() -> Bool {
+        UserDefaults.standard.bool(forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Save the expose-token preference. */
+    private func saveExposeTokenPref(_ value: Bool) {
+        UserDefaults.standard.set(value, forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Generate a new random token, store it, and return it. */
+    private func generateNewToken() -> String {
+        let newToken = randomToken()
+        securityToken = newToken
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Validate a ptolemy:// URL's ?token= against the stored token. Fail closed: no token, no access.
+     * (URLs are deferred until after launch, so the token is loaded by the time this runs.) */
+    private func validateToken(_ url: URL) -> Bool {
+        if securityToken == nil, library != nil { securityToken = loadSecurityToken() }
+        guard let token = securityToken,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let provided = components.queryItems?.first(where: { $0.name == "token" })?.value else {
+            return false
+        }
+        return provided == token
+    }
+
     /* A machine dragged in the list from row `from` to the gap before row `to`; the order is kept for the next start. */
     private func move(_ from: Int, _ to: Int) {
         guard urls.indices.contains(from) else { return }
@@ -695,7 +898,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
-            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale) = settingsAlert(item)
+            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale,
+                 exposeToken, generateToken, tokenField) = settingsAlert(item)
+            /* Show the current security token in the settings alert. */
+            tokenField.stringValue = securityToken ?? ""
+            tokenFieldRef = tokenField
+            exposeToken.state = exposeTokenViaAppleScript ? .on : .off
+            generateToken.target = self
+            generateToken.action = #selector(settingsGenerateToken)
             alert.beginSheetModal(for: window) { response in
                 if response == .alertThirdButtonReturn {
                     self.work {
@@ -740,8 +950,21 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     }
                     self.state("Settings saved.")
                 }
+                /* Save app-level remote access preferences. */
+                let expose = exposeToken.state == .on
+                if expose != self.exposeTokenViaAppleScript {
+                    self.exposeTokenViaAppleScript = expose
+                    self.saveExposeTokenPref(expose)
+                }
             }
         } catch { show(error) }
+    }
+
+    /* Generate a new random security token immediately. Called from the settings alert's "Generate New Token" button. */
+    @objc func settingsGenerateToken() {
+        let newToken = self.generateNewToken()
+        self.tokenFieldRef?.stringValue = newToken
+        self.state("New security token generated: \(newToken)")
     }
     @objc func remove() {
         guard !busy, let folder = selected else { return }
