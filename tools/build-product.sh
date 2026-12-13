@@ -10,11 +10,12 @@ mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.ap
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
 swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
-    product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
+    product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/AgentClient.swift product/SelfTest.swift product/Snapshot.swift \
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
     -o build/Ptolemy.app/Contents/MacOS/Ptolemy
 cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
+cp product/Ptolemy.sdef build/Ptolemy.app/Contents/Resources/Ptolemy.sdef
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
 icons=assets   # the icon and launcher art: assets/ in the repository

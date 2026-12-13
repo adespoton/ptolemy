@@ -605,6 +605,32 @@ func productSelfTest() throws {
         Set(try fm.contentsOfDirectory(atPath: logs.path)) == [
             "session.log", "session-previous.log", "installation.json",
         ], "Session logs: this run's and the previous one")
+    /* PTA1 reply protocol (engine src/agent.c): an accepted file transfer replies kind=0/status=0,
+     * a text reply kind=1/status=0, a malformed request kind=2/status=1. Decode real header bytes
+     * the way AgentClient does, rather than grepping its source. */
+    func replyHeader(_ kind: UInt32, _ status: UInt32, _ count: Int) -> [UInt8] {
+        var h = [UInt8](repeating: 0, count: 16)
+        h[0] = 0x50; h[1] = 0x54; h[2] = 0x41; h[3] = 0x31 // "PTA1"
+        h[4] = UInt8((kind >> 24) & 0xff); h[5] = UInt8((kind >> 16) & 0xff)
+        h[6] = UInt8((kind >> 8) & 0xff); h[7] = UInt8(kind & 0xff)
+        h[8] = UInt8((status >> 24) & 0xff); h[9] = UInt8((status >> 16) & 0xff)
+        h[10] = UInt8((status >> 8) & 0xff); h[11] = UInt8(status & 0xff)
+        h[12] = UInt8((count >> 24) & 0xff); h[13] = UInt8((count >> 16) & 0xff)
+        h[14] = UInt8((count >> 8) & 0xff); h[15] = UInt8(count & 0xff)
+        return h
+    }
+    let accepted = AgentClient.decodeReplyHeader(replyHeader(0, 0, 0))
+    try check(accepted?.kind == 0 && accepted?.status == 0 && accepted?.count == 0,
+              "PTA1 accepted-transfer reply decodes as kind 0/status 0")
+    let text = AgentClient.decodeReplyHeader(replyHeader(1, 0, 4))
+    try check(text?.kind == 1 && text?.status == 0 && text?.count == 4,
+              "PTA1 text reply decodes as kind 1/status 0 with a 4-byte body")
+    let malformed = AgentClient.decodeReplyHeader(replyHeader(2, 1, 0))
+    try check(malformed?.kind == 2 && malformed?.status == 1,
+              "PTA1 malformed-request reply decodes as kind 2/status 1")
+    var badMagic = replyHeader(0, 0, 0); badMagic[0] = 0x58
+    try check(AgentClient.decodeReplyHeader(badMagic) == nil, "PTA1 bad magic is rejected")
+    try check(AgentClient.decodeReplyHeader([0x50, 0x54]) == nil, "PTA1 short header is rejected")
     print(
         "PASS: Mac OS 9, Jaguar and Panther machines, PPC/Intel image controls, sparse disk recipe, locks, atomic create/resize rollback, one resize backup, session logs, native Tools checksums/idempotence and launch policy"
     )
