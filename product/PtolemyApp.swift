@@ -11,14 +11,23 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private var urls = [URL](), items = [Installation?](), index = 0, installer: URL?, identity: InstallerIdentity?,
         message = ""
     private var pendingPackage: URL?
-    private var busy = false, quitting = false, running: URL?, started: Date?
+    private var quitting = false
     /* Security token for ptolemy:// URLs: a web page does not know it, so it cannot drive a guest.
      * The token can be exposed to AppleScript only when exposeTokenViaAppleScript is on. */
     private var securityToken: String?, exposeTokenViaAppleScript = false
     private weak var tokenFieldRef: NSTextField?
     private let tokenFileName = "security-token"
     private let lock = NSLock()
-    private var process: Process?, cancelled = false
+    /* Multiple VMs: running tracks every machine whose engine process is alive.
+     * processes maps each running folder to its engine Process, started records
+     * when each one began. setupInProgress serializes machine startup so two
+     * machines never mount their disks at once, but once started any number of
+     * VMs can run side by side. */
+    private var running: Set<URL> = []
+    private var processes: [URL: Process] = [:]
+    private var started: [URL: Date] = [:]
+    private var setupInProgress = false
+    private var cancelled = false
     private var resources: ProductResources { ProductResources(root: Bundle.main.resourceURL!) }
     func applicationDidFinishLaunching(_ n: Notification) {
         if let chosen = PtolemyApp.machinesFolderChosen, !directoryExists(chosen) {  // its disk is not connected
@@ -74,7 +83,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard window != nil else { pendingPackage = url; return }
         window.makeKeyAndOrderFront(nil)
         guard window.attachedSheet == nil, !quitting else { return }
-        if !busy { reload() }
+        reload()
         revealPackage(url)
     }
     private func revealPackage(_ url: URL) {
@@ -104,10 +113,22 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         openMachine(folder, reportErrors: reportErrors) ? "Opened \(folder.lastPathComponent)" : "Error: could not open \(folder.lastPathComponent)"
     }
 
-    /* Open a .ptolemy machine folder and run its VM. */
+    /* Open a .ptolemy machine folder and run its VM. Multiple machines can run
+     * side by side; if this one is already running, bring its window forward. */
     private func openMachine(_ url: URL, reportErrors: Bool = true) -> Bool {
-        guard !busy else {
-            if reportErrors { show(InstallError("Another machine is running.")) }
+        lock.lock()
+        let alreadyRunning = running.contains(url)
+        let starting = setupInProgress
+        lock.unlock()
+        if alreadyRunning {
+            /* Bring the running machine's window forward. */
+            if let pid = processes[url]?.processIdentifier {
+                _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+            }
+            return true
+        }
+        guard !starting else {
+            if reportErrors { show(InstallError("A machine is starting.")) }
             return false
         }
         do { let _ = try Installation.load(url) } catch {
@@ -116,21 +137,46 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
         if let i = urls.firstIndex(of: url) { index = i }
         message = ""
-        work {
-            try self.resources.validate()
-            try self.run(url)
-        }
+        startMachine(url)
         return true
     }
 
-    /* Signal the engine. A specified machine must be the running one; unspecified means the running machine. */
-    private func coreSignal(_ sig: Int32, _ label: String, specifiedFolder: URL?) -> String {
-        if let folder = specifiedFolder {
-            guard running == folder else { return "Error: \(folder.lastPathComponent) is not running." }
-        } else if running == nil {
-            return "Error: No machine is running."
+    /* Start one machine's engine in its own background task. Any number of VMs
+     * can run side by side; starting the same machine twice is a no-op. */
+    private func startMachine(_ folder: URL) {
+        lock.lock()
+        guard !running.contains(folder) else {
+            lock.unlock()
+            return
         }
-        return signalEngine(sig) ? "\(label) sent" : "Error: Cannot signal the engine process."
+        lock.unlock()
+        message = ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try self.resources.validate()
+                try self.run(folder)
+            } catch {
+                DispatchQueue.main.async {
+                    self.show(error)
+                }
+            }
+        }
+    }
+
+    /* Signal one machine's engine. specifiedFolder names the machine; unspecified means
+     * any running machine (the first one in the running set). */
+    private func coreSignal(_ sig: Int32, _ label: String, specifiedFolder: URL?) -> String {
+        let folder: URL?
+        if let specified = specifiedFolder {
+            guard running.contains(specified) else {
+                return "Error: \(specified.lastPathComponent) is not running."
+            }
+            folder = specified
+        } else {
+            folder = running.first
+            guard folder != nil else { return "Error: No machine is running." }
+        }
+        return signalEngine(sig, for: folder!) ? "\(label) sent" : "Error: Cannot signal \(folder!.lastPathComponent)."
     }
 
     /* Find a library machine folder for a path given in an AppleScript or ptolemy:// reference. */
@@ -216,23 +262,23 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         return provided == token
     }
 
-    /// The PID of the running engine process, or nil if no machine is running.
-    private func enginePID() -> pid_t? {
+    /// The PID of one machine's engine process, or nil if that machine is not running.
+    private func enginePID(for folder: URL) -> pid_t? {
         lock.lock()
         defer { lock.unlock() }
-        return process?.processIdentifier
+        return processes[folder]?.processIdentifier
     }
 
-    /// Send a signal to the running engine process. Silent: callers turn false into their own message.
+    /// Send a signal to one machine's engine process. Silent: callers turn false into their own message.
     @discardableResult
-    private func signalEngine(_ sig: Int32) -> Bool {
-        guard let pid = enginePID() else { return false }
+    private func signalEngine(_ sig: Int32, for folder: URL) -> Bool {
+        guard let pid = enginePID(for: folder) else { return false }
         return kill(pid, sig) == 0
     }
 
-    /* The engine's agent socket: ~/.ptolemy-agent/window.<enginePID>. Only valid while a machine runs. */
-    private func agentSocketPath() -> String? {
-        guard let pid = enginePID() else { return nil }
+    /* One machine's agent socket: ~/.ptolemy-agent/window.<enginePID>. Only valid while that machine runs. */
+    private func agentSocketPath(for folder: URL) -> String? {
+        guard let pid = enginePID(for: folder) else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return home + "/.ptolemy-agent/window.\(pid)"
     }
@@ -268,13 +314,22 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         coreAgentCommand(["/Ptolemy/machine"], timeout: 10, specifiedFolder: specifiedFolder)
     }
 
-    /* The agent client for the running machine, or the reason there is none. A specified
-     * machine other than the running one is an error: its socket does not exist. */
+    /* The agent client for one running machine, or the reason there is none. A specified
+     * machine must be in the running set; unspecified means any running machine. */
     private func agentClient(specifiedFolder: URL?) -> (AgentClient?, String?) {
-        if let folder = specifiedFolder, running != folder {
-            return (nil, "Error: \(folder.lastPathComponent) is not running; the agent socket belongs to the running machine.")
+        let folder: URL
+        if let specified = specifiedFolder {
+            guard running.contains(specified) else {
+                return (nil, "Error: \(specified.lastPathComponent) is not running; its agent socket is not available.")
+            }
+            folder = specified
+        } else {
+            guard let first = running.first else {
+                return (nil, "Error: No machine running; agent socket not available (start a machine first).")
+            }
+            folder = first
         }
-        guard let socketPath = agentSocketPath() else {
+        guard let socketPath = agentSocketPath(for: folder) else {
             return (nil, "Error: No machine running; agent socket not available (start a machine first).")
         }
         return (AgentClient(socketPath: socketPath), nil)
@@ -446,9 +501,17 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         sendReply(replyEvent, coreOpen(folder, reportErrors: false))
     }
 
-    /* Standard 'aevt'/'quit': AppleScript `quit` stops the engine. */
+    /* Standard 'aevt'/'quit': AppleScript `quit` stops all running machines. */
     @objc private func handleStdQuit(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
-        sendReply(replyEvent, signalEngine(SIGTERM) ? "Quit sent" : "Error: No machine is running.")
+        lock.lock()
+        let pids = running.compactMap { processes[$0]?.processIdentifier }
+        lock.unlock()
+        guard !pids.isEmpty else {
+            sendReply(replyEvent, "Error: No machine is running.")
+            return
+        }
+        for pid in pids { kill(pid, SIGTERM) }
+        sendReply(replyEvent, "Quit sent")
     }
 
     /* Generate a new random security token immediately. Called from the settings alert's "Generate New Token" button. */
@@ -474,7 +537,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         ui.sidebar.set(
             urls.indices.map { i -> RowModel in
                 let item = items[i]
-                let live = running == urls[i]
+                let live = running.contains(urls[i])
                 let state =
                     live
                     ? PT("Running")
@@ -490,13 +553,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private func updateCard() {
         guard ui != nil else { return }
         let has = urls.indices.contains(index)
-        let live = has && running == urls[index]
+        let selectedFolder = has ? urls[index] : nil
+        let live = has && running.contains(selectedFolder!)
         let item: Installation? = has ? items[index] : nil
         var m = StageModel()
-        m.busy = busy && running == nil
-        m.actionsEnabled = has && !busy
+        m.busy = setupInProgress
+        m.actionsEnabled = has && !setupInProgress
         if let item = item {
-            let minutes = started.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
+            let minutes = selectedFolder.flatMap { started[$0] }.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
             let cpu = cpus.first(where: { $0.id == item.cpu })?.name ?? item.cpu
             let card = gpuChoices(item, all: true).first(where: { $0.id == item.card })?.name ?? item.card
             let sys = item.installerIdentity.system
@@ -516,12 +580,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 ? PT("Show %@’s Window", sys)
                 : item.phase == .ready
                     ? PT("Start %@", sys) : item.phase == .toolsPending ? PT("Finish Setup") : PT("Continue Installation")
-            m.primaryEnabled = live ? process != nil : !busy
+            m.primaryEnabled = live ? selectedFolder.flatMap { processes[$0] } != nil : !setupInProgress
             let bios = item.installerIdentity.bios
             m.note =
                 live
                 ? (bios ? PT("To stop, shut its system down, or choose Machine › Shut Down.") : PT("To stop, shut down from %@’s Apple menu.", sys))
-                : busy && running != nil
+                : setupInProgress || !running.isEmpty
                     ? PT("Another machine is running.")
                     : message.isEmpty && bios ? PT("Experimental: Ptolemy does not support systems started this way.") : message
             m.shared = bios ? PT("Nothing: no Ptolemy Tools") : m.shared
@@ -541,7 +605,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             m.specs = PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…")
             m.note = message
             m.primary = PT("New Machine…")
-            m.primaryEnabled = !busy
+            m.primaryEnabled = !setupInProgress
         }
         primaryEnabled = m.primaryEnabled
         ui.stage.show(m)
@@ -553,15 +617,16 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(primaryAction): return primaryEnabled
-        case #selector(newMachine), #selector(newBareMachine): return !busy && form == nil && bare == nil
-        case #selector(settings), #selector(remove): return selected != nil && !busy
-        case #selector(duplicate): return selected != nil && !busy && running != selected
+        case #selector(newMachine), #selector(newBareMachine): return !setupInProgress && form == nil && bare == nil
+        case #selector(settings), #selector(remove): return selected != nil && !setupInProgress
+        case #selector(duplicate): return selected.map { selected in !setupInProgress && !running.contains(selected) } ?? false
         case #selector(reveal): return selected != nil
-        case #selector(machinesFolder): return !busy && running == nil && form == nil
+        case #selector(machinesFolder): return !setupInProgress && running.isEmpty && form == nil
         case #selector(machineCommand(_:)), #selector(insertRecent(_:)):
             lock.lock()
-            defer { lock.unlock() }
-            return process?.isRunning == true
+            let live = selected.map { running.contains($0) && processes[$0]?.isRunning == true } ?? false
+            lock.unlock()
+            return live
         default: return true
         }
     }
@@ -580,19 +645,25 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         updateCard()
         if let w = window { NSAlert(error: error).beginSheetModal(for: w) }
     }
-    private func work(_ body: @escaping () throws -> Void) {
-        guard !busy else { return }
-        busy = true
+    /* Run one administrative task at a time (settings, duplicate, remove, …).
+     * Machine startup is handled separately by startMachine() so any number of
+     * VMs can run side by side. */
+    private func performSerialized(_ body: @escaping () throws -> Void) {
         lock.lock()
+        guard !setupInProgress else {
+            lock.unlock()
+            return
+        }
+        setupInProgress = true
         cancelled = false
         lock.unlock()
         refresh()
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try body() }
             DispatchQueue.main.async {
-                self.busy = false
-                self.running = nil
-                self.started = nil
+                self.lock.lock()
+                self.setupInProgress = false
+                self.lock.unlock()
                 self.reload()
                 if case .failure(let e) = result { self.show(e) }
                 if self.quitting { NSApp.terminate(nil) }
@@ -609,25 +680,23 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             newMachine()
             return
         }
-        if running == folder {
+        if running.contains(folder) {
             lock.lock()
-            let pid = process?.processIdentifier
+            let pid = processes[folder]?.processIdentifier
             lock.unlock()
             if let pid { _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows]) }
             return
         }
-        work {
-            try self.resources.validate()
-            try self.run(folder)
-        }
+        startMachine(folder)
     }
     /* About Ptolemy, with its puzzle: guest/agent/about.h (Objective-C, shared with the engine and Ptolemy Tools). */
     /* The running machine's commands from this window's Machine menu: a distributed notification for the engine's process
      * (guest_window_macos.m, launcherCommand). Disk images and files are chosen here, on this desktop. */
     @objc func machineCommand(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
+        guard let folder = selected else { return }
         lock.lock()
-        let child = process
+        let child = processes[folder]
         lock.unlock()
         guard let pid = child?.processIdentifier, child?.isRunning == true else { return }
         var info: [String: Any] = ["command": name]
@@ -637,8 +706,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             panel.canChooseDirectories = name == "files"
             panel.prompt = name == "insert" ? PT("Insert") : PT("Send")
             panel.message = name == "insert"
-                ? PT("Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive for %@.", system(running))
-                : PT("Choose files or folders to send to %@.", system(running))
+                ? PT("Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive for %@.", system(folder))
+                : PT("Choose files or folders to send to %@.", system(folder))
             guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
             info["paths"] = panel.urls.map { $0.path }
         }
@@ -661,8 +730,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /// Machine > Recent Disk Images: asks the running machine's engine to insert this image again.
     @objc func insertRecent(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
+        guard let folder = selected else { return }
         lock.lock()
-        let child = process
+        let child = processes[folder]
         lock.unlock()
         guard let pid = child?.processIdentifier, child?.isRunning == true else { return }
         DistributedNotificationCenter.default().postNotificationName(
@@ -672,7 +742,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /* The Dock icon's menu while a machine runs: the commands one most wants without its window. */
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         lock.lock()
-        let live = process?.isRunning == true
+        let live = !running.isEmpty
         lock.unlock()
         guard live else { return nil }
         let m = NSMenu()
@@ -690,9 +760,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     /* File > Duplicate: a copy of the stopped machine below it in the list (ProductLibrary.duplicate). */
     @objc func duplicate() {
-        guard !busy, let folder = selected, running != folder else { return }
+        guard !setupInProgress, let folder = selected, !running.contains(folder) else { return }
         let at = index, shown = urls.map { $0.lastPathComponent }
-        work {
+        performSerialized {
             let copy = try self.library.duplicate(folder)
             var order = UserDefaults.standard.stringArray(forKey: "MachineOrder") ?? shown
             if !order.contains(folder.lastPathComponent) { order = shown }
@@ -721,7 +791,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             try fm.createDirectory(at: stage, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: stage) }
             if let folder = selected, let i = urls.firstIndex(of: folder) {
-                about += "Machine: \(items[i]?.name ?? "?"), \(system(folder))\(running == folder ? ", running" : "")\n"
+                about += "Machine: \(items[i]?.name ?? "?"), \(system(folder))\(running.contains(folder) ? ", running" : "")\n"
                 for file in ["installation.json", "session.log", "session-previous.log"]
                 where fm.fileExists(atPath: folder.appendingPathComponent(file).path) {
                     try fm.copyItem(at: folder.appendingPathComponent(file), to: stage.appendingPathComponent(file))
@@ -775,7 +845,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /// Machines Folder...: where the machines are listed and made; the user can choose another folder (an external disk
     /// too) or go back to the default.
     @objc func machinesFolder() {
-        guard !busy, running == nil, form == nil else { return }
+        guard !setupInProgress, running.isEmpty, form == nil else { return }
         let a = NSAlert()
         a.messageText = PT("Machines Folder")
         a.informativeText =
@@ -835,7 +905,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     /* New machine: its own sheet (install image, name, disk size). */
     @objc func newMachine() {
-        guard !busy, form == nil else { return }
+        guard !setupInProgress, form == nil else { return }
         installer = nil
         identity = nil
         let f = NewMachineForm()
@@ -857,7 +927,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     /* A machine without a system (owner 14.12): its sheet, its CD image, then created and started as it is. */
     @objc func newBareMachine() {
-        guard !busy, form == nil, bare == nil else { return }
+        guard !setupInProgress, form == nil, bare == nil else { return }
         let b = BareMachineForm()
         b.choose = { [weak b] in
             guard let b else { return }
@@ -880,7 +950,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             return
         }
         closeSheet()
-        work {
+        performSerialized {
             try self.resources.validate()
             self.state(PT("Creating the disk…"))
             let folder = try self.library.create(item)
@@ -891,11 +961,11 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     self.refresh()
                 }
             }
-            try self.run(folder)
+            self.startMachine(folder)
         }
     }
     private func pick() {
-        guard !busy else { return }
+        guard !setupInProgress else { return }
         let p = NSOpenPanel()
         p.title = PT("Choose a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard Install Disc Image")
         p.allowedContentTypes = [.diskImage, UTType(filenameExtension: "iso") ?? .data]
@@ -903,7 +973,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         p.beginSheetModal(for: form?.window ?? window) { if $0 == .OK, let url = p.url { self.choose(url) } }
     }
     private func choose(_ url: URL) {
-        guard !busy else { return }
+        guard !setupInProgress else { return }
         form?.chosen.stringValue = PT("Checking %@…", url.lastPathComponent)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -942,7 +1012,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             item.ram = identity.classic || identity.early ? 512 : 1024
         }  // the display follows the screen (environment)
         closeSheet()
-        work {
+        performSerialized {
             try self.resources.validate()
             self.state(PT("Creating the %@ disk…", identity.system))
             let folder = try self.library.create(item)
@@ -953,7 +1023,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     self.refresh()
                 }
             }
-            try self.run(folder)
+            self.startMachine(folder)
         }
     }
     private func run(_ folder: URL) throws {
@@ -1100,19 +1170,21 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             }
             do {
                 try child.run()
-                process = child
+                lock.lock()
+                processes[folder] = child
+                running.insert(folder)
+                started[folder] = Date()
                 lock.unlock()
+                DispatchQueue.main.async {
+                    self.message = ""
+                    self.refresh()
+                }
             } catch {
-                process = nil
+                lock.lock()
+                processes[folder] = nil
                 lock.unlock()
                 try? log.close()
                 throw error
-            }
-            DispatchQueue.main.async {
-                self.running = folder
-                self.started = Date()
-                self.message = ""
-                self.refresh()
             }
             state(
                 item.phase == .installer
@@ -1121,14 +1193,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             child.waitUntilExit()
             try log.close()
             lock.lock()
-            process = nil
+            processes[folder] = nil
+            running.remove(folder)
+            started[folder] = nil
             let stop = cancelled
             lock.unlock()
             try optical?.close()
             try? FileManager.default.removeItem(at: shadow)
             DispatchQueue.main.async {
-                self.running = nil
-                self.started = nil
                 self.refresh()
             }
             if stop { return }
@@ -1161,7 +1233,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
     }
     @objc func settings() {
-        guard !busy, let folder = selected else { return }
+        guard !setupInProgress, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
             let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, network, speed,
@@ -1176,16 +1248,17 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 // Resume Installer starts immediately and must respect the selected network policy too.
                 item.networkMode = NetworkMode(rawValue: network.indexOfSelectedItem) ?? .off
                 if response == .alertThirdButtonReturn {
-                    self.work {
-                        do {
-                            let lease = try ProductLock(folder)
-                            defer { withExtendedLifetime(lease) {} }
-                            item.phase = .installer
-                            try item.save(folder)
-                        }
+                    do {
+                        let lease = try ProductLock(folder)
+                        defer { withExtendedLifetime(lease) {} }
+                        item.phase = .installer
+                        try item.save(folder)
                         try self.resources.validate()
-                        try self.run(folder)
+                    } catch {
+                        self.show(error)
+                        return
                     }
+                    self.startMachine(folder)
                     return
                 }
                 guard response == .alertFirstButtonReturn else { return }
@@ -1209,7 +1282,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     self.show(InstallError(PT("Disk size must stay the same or increase, up to %@ GB", limit)))
                     return
                 }
-                self.work {
+                self.performSerialized {
                     if size > item.diskGiB {
                         self.state(PT("Growing a cloned disk; keeping a recovery copy…"))
                         try self.library.resize(folder, to: size, settings: item)
@@ -1230,7 +1303,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         } catch { show(error) }
     }
     @objc func remove() {
-        guard !busy, let folder = selected else { return }
+        guard !setupInProgress, let folder = selected, !running.contains(folder) else { return }
         let a = NSAlert()
         a.messageText = PT("Move this %@ machine to the Trash?", system(folder))
         a.informativeText = PT("Its disk and saved files go to the Mac’s Trash. Your install DVD image is kept.")
@@ -1238,7 +1311,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         a.addButton(withTitle: PT("Cancel"))
         a.beginSheetModal(for: window) {
             if $0 == .alertFirstButtonReturn {
-                self.work {
+                self.performSerialized {
                     try self.library.trash(folder)
                     self.state(PT("Moved to the Trash."))
                 }
@@ -1246,12 +1319,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard busy else { return .terminateNow }
-        let sys = system(running)
+        guard !running.isEmpty else { return .terminateNow }
+        let sys = system(running.first)
         let a = NSAlert()
         a.messageText = PT("Shut down %@ and quit Ptolemy?", sys)
         a.informativeText =
-            PT("%@ shuts down as from its Apple menu; its applications may ask you to save first. Ptolemy quits when %@ has stopped.", sys, sys)
+            PT("%@ shuts down as from its Apple menu; its applications may ask you to save first. Ptolemy quits when all machines have stopped.", sys, sys)
         a.addButton(withTitle: PT("Shut Down and Quit"))
         a.addButton(withTitle: PT("Cancel"))
         // SIGHUP asks Tiger to shut down (stand_window_macos.m); SIGTERM would stop it at once and lose its unwritten data.
@@ -1259,10 +1332,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             quitting = true
             lock.lock()
             cancelled = true
-            let child = process
+            let pids = running.compactMap { processes[$0]?.processIdentifier }
             lock.unlock()
-            if child?.isRunning == true { kill(child!.processIdentifier, SIGHUP) }
-            state(PT("Waiting for %@ to shut down…", sys))
+            for pid in pids { kill(pid, SIGHUP) }
+            state(PT("Waiting for machines to shut down…"))
         }
         return .terminateCancel
     }
@@ -1271,7 +1344,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         let urls =
             info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
             as? [URL]
-        return urls?.count == 1 && !busy ? urls?[0] : nil
+        return urls?.count == 1 && !setupInProgress ? urls?[0] : nil
     }
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard droppedImage(sender) != nil else { return [] }
@@ -1288,7 +1361,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         return true
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if busy {
+        if !running.isEmpty {
             NSApp.terminate(nil)
             return false
         }
