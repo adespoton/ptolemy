@@ -839,6 +839,38 @@ func productSelfTest() throws {
         Set(try fm.contentsOfDirectory(atPath: logs.path)) == [
             "session.log", "session-previous.log", "installation.json",
         ], "Session logs: this run's and the previous one")
+    /* PTA1 reply protocol (engine src/agent.c): an accepted command replies kind 0/status 0,
+     * an error kind 1/status 1, status kind 2/status 0, truncated output kind 3. Decode real
+     * reply header bytes the way AgentClient does, rather than grepping its source. */
+    func replyHeader(_ kind: UInt32, _ status: UInt32, _ count: Int) -> [UInt8] {
+        var h = [UInt8](repeating: 0, count: 16)
+        h[0] = 0x50; h[1] = 0x54; h[2] = 0x41; h[3] = 0x31 // "PTA1"
+        h[4] = UInt8((kind >> 24) & 0xff); h[5] = UInt8((kind >> 16) & 0xff)
+        h[6] = UInt8((kind >> 8) & 0xff); h[7] = UInt8(kind & 0xff)
+        h[8] = UInt8((status >> 24) & 0xff); h[9] = UInt8((status >> 16) & 0xff)
+        h[10] = UInt8((status >> 8) & 0xff); h[11] = UInt8(status & 0xff)
+        h[12] = UInt8((count >> 24) & 0xff); h[13] = UInt8((count >> 16) & 0xff)
+        h[14] = UInt8((count >> 8) & 0xff); h[15] = UInt8(count & 0xff)
+        return h
+    }
+    let output = AgentClient.decodeReplyHeader(replyHeader(0, 0, 4))
+    try check(output?.kind == 0 && output?.status == 0 && output?.count == 4,
+              "PTA1 command output decodes as kind 0/status 0 with a 4-byte body")
+    let error = AgentClient.decodeReplyHeader(replyHeader(1, 1, 0))
+    try check(error?.kind == 1 && error?.status == 1 && error?.count == 0,
+              "PTA1 error reply decodes as kind 1/status 1")
+    let status = AgentClient.decodeReplyHeader(replyHeader(2, 0, 0))
+    try check(status?.kind == 2 && status?.status == 0 && status?.count == 0,
+              "PTA1 status reply decodes as kind 2/status 0")
+    let denied = AgentClient.decodeReplyHeader(replyHeader(1, 5, 0))
+    try check(denied?.kind == 1 && denied?.status == 5,
+              "PTA1 denied access decodes as kind 1/status 5 (PTA_DENIED)")
+    let cancelled = AgentClient.decodeReplyHeader(replyHeader(1, 6, 0))
+    try check(cancelled?.kind == 1 && cancelled?.status == 6,
+              "PTA1 cancellation decodes as kind 1/status 6 (PTA_CANCELLED)")
+    var badMagic = replyHeader(0, 0, 0); badMagic[0] = 0x58
+    try check(AgentClient.decodeReplyHeader(badMagic) == nil, "PTA1 bad magic is rejected")
+    try check(AgentClient.decodeReplyHeader([0x50, 0x54]) == nil, "PTA1 short header is rejected")
     print(
         "PASS: Mac OS 9, Jaguar and Panther machines, PPC/Intel image controls, sparse disk recipe, locks, atomic create/resize rollback, one resize backup, session logs, native Tools checksums/idempotence and launch policy"
     )

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Ptolemy Terminology">
+    <!-- Suite and command/parameter codes are FourCharCodes: exactly 4 characters.
+         They must match registerAppleEventHandlers() in product/PtolemyApp.swift. -->
+    <suite name="Ptolemy" code="PtOm" description="Control Ptolemy virtual machines and their guests">
+        <command name="pause" code="PtOmPtPa" description="Pause the running machine (SIGUSR1)">
+            <direct-parameter type="text" optional="yes" description="Machine name or path"/>
+            <result type="text"/>
+        </command>
+        <command name="resume" code="PtOmPtRe" description="Resume a paused machine (SIGUSR2)">
+            <direct-parameter type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="shut down" code="PtOmPtSh" description="Gracefully shut down the guest system (SIGHUP)">
+            <direct-parameter type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="agent status" code="PtOmPtAs" description="Check if the guest agent is registered">
+            <direct-parameter type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="agent command" code="PtOmPtAc" description="Run a command inside the guest OS">
+            <direct-parameter type="text" description="Command text (argv split on spaces), or a list of arguments"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
+            <result type="text"/>
+        </command>
+        <command name="set clipboard" code="PtOmPtCl" description="Set the guest pasteboard text">
+            <direct-parameter type="text" description="Text to set on the pasteboard"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
+            <result type="text"/>
+        </command>
+        <command name="machine info" code="PtOmPtMi" description="Get guest system information as JSON (sysctl)">
+            <direct-parameter type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="get token" code="PtOmPtTk" description="Get the security token for ptolemy:// URI access. Only works when 'Expose token via AppleScript' is on in Settings.">
+            <result type="text" description="The security token."/>
+        </command>
+    </suite>
+</dictionary>
